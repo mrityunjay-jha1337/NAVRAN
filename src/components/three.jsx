@@ -10,7 +10,6 @@ import {
     DEFAULT_ROAD_CONFIG,
     getProceduralRoadCurve,
     getProceduralRoadElevation,
-    projectToNearestRoadPoint,
     sampleForwardRoadTarget,
     computeRayDistanceToRoadEdge,
 } from './Road.js';
@@ -26,8 +25,6 @@ function ThreeScene() {
     const speedBlurRef = useRef(null);
     const radarCanvasRef = useRef(null);
     const coordsRef = useRef(null);
-    const targetBadgeRef = useRef(null);
-    const aiBadgeRef = useRef(null);
 
     const [debugVisible, setDebugVisible] = useState(false);
     const debugVisibleRef = useRef(false);
@@ -371,8 +368,8 @@ function ThreeScene() {
         // Driving Tuning Parameters (Tuned for smooth, realistic sports car physics)
         const CAR_MASS = 1500;                     // 1500 kg Real Car Mass
         const WHEEL_MASS = 25;                     // 25 kg per wheel
-        const NORMAL_FORWARD_SPEED = 40;           // ~86 km/h normal cruising top speed
-        const BOOST_FORWARD_SPEED = 100;            // ~151 km/h Turbo Nitro top speed
+        const NORMAL_FORWARD_SPEED = 40;           // ~144 km/h normal cruising top speed
+        const BOOST_FORWARD_SPEED = 65;            // ~234 km/h Turbo Nitro top speed
         const NORMAL_ACCEL_FORCE = CAR_MASS * 18;  // Responsive engine acceleration
         const BOOST_ACCEL_FORCE = CAR_MASS * 40;   // Explosive Turbo Nitro force
         const MAX_REVERSE_SPEED = 18;              // ~65 km/h max reverse
@@ -454,16 +451,27 @@ function ThreeScene() {
         const aiInputBuffer = new Float32Array(30);
         let onnxSession = null;
         let isInferring = false;
+        let isDisposed = false;
         let aiActionOutput = [0.0, 0.0, -1.0];
+        let prevCarPos = { x: 0, y: 0, z: 0 };
+        let hasPrevCarPos = false;
 
         // Load the trained neural network actor policy
-        ort.InferenceSession.create('/models/car_agent.onnx', {
+        ort.InferenceSession.create('/models/car_agent.onnx?v=' + Date.now(), {
             executionProviders: ['wasm']
         }).then(session => {
+            if (isDisposed) {
+                try {
+                    session.release();
+                } catch {
+                    // Ignore release error on early unmount
+                }
+                return;
+            }
             onnxSession = session;
             console.log('[ONNX Web] Autonomous Driving Policy loaded successfully from /models/car_agent.onnx');
         }).catch(err => {
-            console.warn('[ONNX Web] Model loading deferred (using heuristic pursuit controller):', err);
+            console.warn('[ONNX Web] Model loading deferred:', err);
         });
 
         // 5. Ground Surface Instance (Perlin Noise Shader & Visual Mesh)
@@ -486,12 +494,10 @@ function ThreeScene() {
         scene.add(targetBeacon.mesh);
         let currentTarget = sampleForwardRoadTarget(0.0, groundParamsRef.current.seed);
         targetCoordRef.current = currentTarget;
-        let targetTimer = 0.0;
         const handleNewTarget = () => {
             const carPos = carBody ? carBody.translation() : { x: 0 };
             currentTarget = sampleForwardRoadTarget(carPos.x, groundParamsRef.current.seed);
             targetCoordRef.current = currentTarget;
-            targetTimer = 0.0;
         };
         window.addEventListener('car:new-target', handleNewTarget);
 
@@ -563,6 +569,7 @@ function ThreeScene() {
             carBody.setAngvel({ x: 0, y: 0, z: 0 }, true);
 
             prevCarCenter = new THREE.Vector3(0, spawnY + 0.85, 0);
+            hasPrevCarPos = false;
             isDrivingState = false;
             currentCamDir = -1.0;
             userZoomDist = 7.0;
@@ -583,7 +590,6 @@ function ThreeScene() {
             if (speedBlurRef.current) speedBlurRef.current.style.opacity = '0';
             currentTarget = sampleForwardRoadTarget(0.0, groundParamsRef.current.seed);
             targetCoordRef.current = currentTarget;
-            targetTimer = 0.0;
         };
 
         const handleCarRespawn = () => {
@@ -732,13 +738,15 @@ function ThreeScene() {
                 carBody = world.createRigidBody(carBodyDesc);
                 carBodyRef.current = carBody;
 
-                // Chassis Collider (Zero restitution prevents bottom-out bouncing!)
-                const chassisColliderDesc = RAPIER.ColliderDesc.cuboid(1.95, 0.38, 0.80)
-                    .setTranslation(0.22, 0.70, 0)
+                // Chassis Collider with rounded bevel shoulders and elevated clearance
+                // Prevents front nose digging or snagging on steep mountain inclines
+                const chassisColliderDesc = RAPIER.ColliderDesc.roundCuboid(1.90, 0.35, 0.78, 0.04)
+                    .setTranslation(0.22, 0.72, 0)
                     .setRestitution(0.0) // Non-bouncy chassis
                     .setRestitutionCombineRule(RAPIER.CoefficientCombineRule.Min)
                     .setMass(CAR_MASS)
-                    .setFriction(0.1);
+                    .setFriction(0.0)
+                    .setFrictionCombineRule(RAPIER.CoefficientCombineRule.Min);
                 world.createCollider(chassisColliderDesc, carBody);
 
                 // Four Wheel Colliders with Smooth Unified Circular Geometry (Zero Subdivided Slices)
@@ -872,7 +880,7 @@ function ThreeScene() {
             let currentCarSpeed = 0.0;
 
             let carPos = { x: 0, y: 0, z: 0 };
-            let terrainH = 0.0;
+            let terrainH;
             let groundClearance = 0.0;
             let isAirborne = false;
 
@@ -919,45 +927,66 @@ function ThreeScene() {
                     const speedKmh = absSpeed * 3.6;
 
                     // Target Beacon update & arrival detection
-                    let localDx = 0;
-                    let localDz = 0;
-                    let tdist = 100.0;
                     if (targetBeacon) {
                         targetBeacon.updatePosition(currentTarget.x, currentTarget.y, currentTarget.z);
                         targetBeacon.animate(delta);
 
+                        if (!hasPrevCarPos) {
+                            prevCarPos = { ...carPos };
+                            hasPrevCarPos = true;
+                        }
+
                         const carYaw = Math.atan2(forward.z, forward.x);
-                        const tdx = currentTarget.x - carPos.x;
-                        const tdz = currentTarget.z - carPos.z;
-                        tdist = Math.hypot(tdx, tdz);
+                        let tdx = currentTarget.x - carPos.x;
+                        let tdz = currentTarget.z - carPos.z;
+                        let tdist = Math.hypot(tdx, tdz);
                         targetDistRef.current = tdist;
 
-                        localDx = tdx * Math.cos(carYaw) + tdz * Math.sin(carYaw);
-                        localDz = -tdx * Math.sin(carYaw) + tdz * Math.cos(carYaw);
+                        let localDx = tdx * Math.cos(carYaw) + tdz * Math.sin(carYaw);
+                        let localDz = -tdx * Math.sin(carYaw) + tdz * Math.cos(carYaw);
 
-                        targetTimer += delta;
+                        // Continuous Swept-Sphere Checkpoint Hit Detection:
+                        // Eliminates discrete frame tunnelling at ultra-high speeds (up to 360 km/h)
+                        const segX = carPos.x - prevCarPos.x;
+                        const segZ = carPos.z - prevCarPos.z;
+                        const segLenSq = segX * segX + segZ * segZ;
+                        let u = 0.0;
+                        if (segLenSq > 0.0001) {
+                            u = ((currentTarget.x - prevCarPos.x) * segX + (currentTarget.z - prevCarPos.z) * segZ) / segLenSq;
+                            u = THREE.MathUtils.clamp(u, 0.0, 1.0);
+                        }
+                        const closestX = prevCarPos.x + u * segX;
+                        const closestZ = prevCarPos.z + u * segZ;
+                        const sweptDist = Math.hypot(currentTarget.x - closestX, currentTarget.z - closestZ);
 
-                        // Continuous Checkpoint Hit & Gate Traversal Detection:
-                        // 1. Physical Touch: Car body intersects beacon radius (beacon radius 4.5m + car radius 2.2m)
-                        const isCloseTouch = tdist <= 5.8;
-                        // 2. Traversed checkpoint gate: car passes through checkpoint transverse plane within 5.0m lateral offset
-                        const isPlaneTraversed = (carPos.x >= currentTarget.x - 1.2) && (carPos.x <= currentTarget.x + 3.5) && (Math.abs(localDz) <= 5.0);
-                        const isCheckpointHit = isCloseTouch || (isPlaneTraversed && !isAirborne);
+                        // 1. True Physical Touch: Car body physically collides with beacon (touch radius <= 3.5m)
+                        // No transverse plane heuristics or side-passing cheats - car must physically hit the target!
+                        const isPhysicalTouch = (tdist <= 3.5 || sweptDist <= 3.5) && !isAirborne;
+                        const isCheckpointHit = isPhysicalTouch;
 
-                        const roadCenterForTarget = getProceduralRoadCurve(carPos.x, groundParamsRef.current.seed);
-                        const isCarOffRoadNearTarget = Math.abs(carPos.z - roadCenterForTarget.z) > 14.0;
-
+                        let targetChanged = false;
                         if (isCheckpointHit) {
                             targetBeacon.triggerHit();
-                            currentTarget = sampleForwardRoadTarget(currentTarget.x, groundParamsRef.current.seed);
-                            targetCoordRef.current = currentTarget;
-                            targetTimer = 0.0;
-                        } else if (carPos.x > currentTarget.x + (isCarOffRoadNearTarget ? 8.0 : 18.0) && tdist > 5.8) {
-                            // Advance to next forward target if car has cleanly passed waypoint along +X
                             currentTarget = sampleForwardRoadTarget(carPos.x, groundParamsRef.current.seed);
                             targetCoordRef.current = currentTarget;
-                            targetTimer = 0.0;
+                            targetChanged = true;
+                        } else if (carPos.x > currentTarget.x + 2.0 && !isCheckpointHit) {
+                            // Target missed! Advance to next forward target cleanly once waypoint is passed along +X
+                            currentTarget = sampleForwardRoadTarget(carPos.x, groundParamsRef.current.seed);
+                            targetCoordRef.current = currentTarget;
+                            targetChanged = true;
                         }
+
+                        if (targetChanged) {
+                            tdx = currentTarget.x - carPos.x;
+                            tdz = currentTarget.z - carPos.z;
+                            tdist = Math.hypot(tdx, tdz);
+                            targetDistRef.current = tdist;
+                            localDx = tdx * Math.cos(carYaw) + tdz * Math.sin(carYaw);
+                            localDz = -tdx * Math.sin(carYaw) + tdz * Math.cos(carYaw);
+                        }
+
+                        prevCarPos = { ...carPos };
 
                         // Assemble complete 30-D Observation Space (Section 4 of plan.md)
                         const rayAngles = [-1.309, -0.785, -0.523, -0.261, 0.0, 0.261, 0.523, 0.785, 1.309];
@@ -1026,7 +1055,7 @@ function ThreeScene() {
                         aiInputBuffer[21] = (getProceduralRoadElevation(carPos.x + 5.0, groundParamsRef.current.seed) - carPos.y) / 5.0;
                         aiInputBuffer[22] = (getProceduralRoadElevation(carPos.x + 15.0, groundParamsRef.current.seed) - carPos.y) / 15.0;
                         aiInputBuffer[23] = (getProceduralRoadElevation(carPos.x + 35.0, groundParamsRef.current.seed) - carPos.y) / 35.0;
-                        aiInputBuffer[24] = THREE.MathUtils.clamp((delta - 0.0166) / 0.01, -1.0, 1.0);
+                        aiInputBuffer[24] = 0.0;
                         aiInputBuffer[25] = THREE.MathUtils.clamp(tdist / 300.0, 0.0, 1.0);
                         aiInputBuffer[26] = THREE.MathUtils.clamp(localDx / 300.0, -1.0, 1.0);
                         aiInputBuffer[27] = THREE.MathUtils.clamp(localDz / 16.0, -1.0, 1.0);
@@ -1099,153 +1128,22 @@ function ThreeScene() {
                     let isAiDriven = false;
                     let aiIsBoosting = false;
 
-                    // Analytical road curvature helper: kappa = |d2z| / (1 + dz^2)^1.5
-                    const getCurvatureAt = (x, seed) => {
-                        const rL = getProceduralRoadCurve(x - 1.0, seed);
-                        const rR = getProceduralRoadCurve(x + 1.0, seed);
-                        const d2z = (rR.dz - rL.dz) * 0.5;
-                        return Math.abs(d2z) / Math.pow(1.0 + rL.dz * rL.dz, 1.5);
-                    };
-
                     if (aiDriverActiveRef.current && carBody) {
                         isAiDriven = true;
-                        const carPos = carBody.translation();
-                        const carYaw = Math.atan2(forward.z, forward.x);
-                        const seed = groundParamsRef.current.seed;
+                        // Pure Reinforcement Learning: Continuous 3-Channel Direct Actuation
+                        // Channel 0: Steering [-1.0, 1.0] (-1 = Right, +1 = Left)
+                        // Channel 1: Throttle / Brake [-1.0, 1.0] (>0 = Throttle, <0 = Brake)
+                        // Channel 2: Nitro Boost (>0.0 = Shift Nitro Boost)
+                        const modelSteer = THREE.MathUtils.clamp(aiActionOutput[0], -1.0, 1.0);
+                        const modelThrottle = THREE.MathUtils.clamp(aiActionOutput[1], -1.0, 1.0);
+                        const modelBoost = aiActionOutput[2] > 0.0;
 
-                        // 1. Current Road Centerline at Car & Off-road status
-                        const roadAtCar = getProceduralRoadCurve(carPos.x, seed);
-                        const lateralDeviation = carPos.z - roadAtCar.z; // + = right of center (+Z), - = left of center (-Z)
-                        const absLatDev = Math.abs(lateralDeviation);
-                        const roadHalfWidth = (roadParamsRef.current?.roadWidth ?? 32.0) * 0.5; // 16.0m
-                        const isOffRoad = absLatDev > (roadHalfWidth - 2.5); // Outside road corridor (>13.5m)
+                        aiSteerFactor = modelSteer;
+                        const targetThrottle = modelThrottle;
+                        aiIsBoosting = modelBoost && (targetThrottle > 0.0);
 
-                        // 2. Yellow LiDAR Beam Lock to Checkpoint (Target Beacon Vector in Car Local Frame)
-                        // localDx is forward distance to checkpoint, localDz is lateral offset (+ = right, - = left)
-                        // yellowLidarAngle: 0 = heading straight along yellow beam, >0 = target to right, <0 = target to left
-                        const yellowLidarAngle = Math.atan2(localDz, localDx);
-
-                        let targetSteering = 0;
-                        let targetThrottle = 1.0;
-                        let targetShift = false;
-
-                        if (isOffRoad) {
-                            // -------------------------------------------------------------
-                            // OFF-ROAD CHECKPOINT RECOVERY: Directly follow the yellow LiDAR!
-                            // -------------------------------------------------------------
-                            // Steer aggressively along the yellow LiDAR beam straight toward the checkpoint beacon
-                            targetSteering = THREE.MathUtils.clamp(yellowLidarAngle * 2.2, -1.0, 1.0);
-
-                            if (isAirborne) {
-                                targetThrottle = 0.25;
-                                targetShift = false;
-                                aiIsBoosting = false;
-                                targetSteering = THREE.MathUtils.clamp(yellowLidarAngle * 1.5, -0.65, 0.65);
-                            } else {
-                                const alignErr = Math.abs(yellowLidarAngle);
-
-                                if (alignErr < 0.35) {
-                                    // Well aligned with yellow LiDAR: Full throttle & turbo nitro boost back to tarmac!
-                                    targetThrottle = 1.0;
-                                    const canBoostOffRoad = (alignErr < 0.22) && (forwardSpeed > 10.0) && (tdist > 25.0);
-                                    targetShift = canBoostOffRoad;
-                                    aiIsBoosting = canBoostOffRoad;
-                                } else if (alignErr < 0.95) {
-                                    // Moderate heading angle: full throttle up to safe turning speed
-                                    targetThrottle = forwardSpeed > 36.0 ? 0.35 : 1.0;
-                                    targetShift = false;
-                                    aiIsBoosting = false;
-                                } else {
-                                    // Sharp turn needed to face yellow LiDAR: provide positive torque for turning grip
-                                    if (forwardSpeed < 12.0) {
-                                        targetThrottle = 0.95; // Power forward to give steering wheels turning bite
-                                    } else if (forwardSpeed > 22.0) {
-                                        targetThrottle = -0.35; // Gentle trail brake to pull nose into turn
-                                    } else {
-                                        targetThrottle = 0.65;
-                                    }
-                                    targetShift = false;
-                                    aiIsBoosting = false;
-                                }
-                            }
-                        } else {
-                            // -------------------------------------------------------------
-                            // ON-ROAD RACING MODE: High-speed corridor tracking & racing line
-                            // -------------------------------------------------------------
-                            const roadTangent = Math.atan2(roadAtCar.dz, 1.0);
-                            const normAngle = (a) => Math.atan2(Math.sin(a), Math.cos(a));
-                            const tangentHeadingErr = normAngle(roadTangent - carYaw);
-
-                            // High-Speed Curvature Velocity Profile
-                            const MAX_LAT_ACCEL = 24.0;
-                            let safeTargetSpeed = BOOST_FORWARD_SPEED; // 100 m/s (~360 km/h) max on long straights
-
-                            // Lookahead horizon: scan upcoming road curvature up to 90m ahead in road corridor
-                            const scanOffsets = [0.0, 10.0, 22.0, 36.0, 52.0, 70.0, 90.0];
-                            for (let i = 0; i < scanOffsets.length; i++) {
-                                const distAhead = scanOffsets[i];
-                                const scanX = carPos.x + distAhead;
-                                const kappa = getCurvatureAt(scanX, seed);
-
-                                const safeTurnSpeed = kappa > 0.001
-                                    ? THREE.MathUtils.clamp(Math.sqrt(MAX_LAT_ACCEL / kappa), 32.0, BOOST_FORWARD_SPEED)
-                                    : BOOST_FORWARD_SPEED;
-
-                                const allowedSpeed = Math.sqrt(safeTurnSpeed * safeTurnSpeed + 2.0 * 18.0 * distAhead);
-                                if (allowedSpeed < safeTargetSpeed) {
-                                    safeTargetSpeed = allowedSpeed;
-                                }
-                            }
-
-                            // Anti-Spin / Anti-Donut Safeguard on tarmac
-                            const isFacingBackward = Math.abs(tangentHeadingErr) > (Math.PI * 0.42);
-
-                            if (isFacingBackward) {
-                                targetSteering = THREE.MathUtils.clamp(tangentHeadingErr * 1.4, -0.65, 0.65);
-                                targetThrottle = forwardSpeed > 2.0 ? -0.8 : 0.6;
-                                targetShift = false;
-                                aiIsBoosting = false;
-                            } else if (isAirborne) {
-                                targetThrottle = 0.0;
-                                targetShift = false;
-                                aiIsBoosting = false;
-                                targetSteering = THREE.MathUtils.clamp(-lateralDeviation / 6.0, -0.5, 0.5);
-                            } else {
-                                targetThrottle = 1.0;
-
-                                const canBoost = (absLatDev < 11.0) && (Math.abs(tangentHeadingErr) < 0.35) && (forwardSpeed > 8.0);
-                                targetShift = canBoost;
-                                aiIsBoosting = canBoost;
-
-                                if (forwardSpeed > safeTargetSpeed + 3.0) {
-                                    targetShift = false;
-                                    aiIsBoosting = false;
-                                    targetThrottle = -THREE.MathUtils.clamp((forwardSpeed - safeTargetSpeed) / 6.0, 0.3, 1.0);
-                                }
-
-                                // Target hunting directly along yellow LiDAR angle
-                                const tHeading = yellowLidarAngle;
-
-                                // Edge guard only near road shoulder (10.5m to 14.0m)
-                                let edgeGuard = 0.0;
-                                if (absLatDev > 10.5) {
-                                    const excess = (absLatDev - 10.5) / 3.5;
-                                    edgeGuard = -Math.sign(lateralDeviation) * excess * 0.65;
-                                }
-
-                                targetSteering = tHeading * 1.35 + tangentHeadingErr * 0.65 + edgeGuard;
-
-                                if (onnxSession && aiActionOutput && absLatDev < 12.0) {
-                                    const modelSteer = THREE.MathUtils.clamp(aiActionOutput[0], -1.0, 1.0);
-                                    targetSteering = THREE.MathUtils.lerp(targetSteering, modelSteer, 0.25);
-                                }
-                            }
-                        }
-
-                        aiSteerFactor = THREE.MathUtils.clamp(targetSteering, -1.0, 1.0);
-
-                        const speedCap = targetShift ? BOOST_FORWARD_SPEED : NORMAL_FORWARD_SPEED;
-                        const accelBase = targetShift ? BOOST_ACCEL_FORCE : NORMAL_ACCEL_FORCE;
+                        const speedCap = aiIsBoosting ? BOOST_FORWARD_SPEED : NORMAL_FORWARD_SPEED;
+                        const accelBase = aiIsBoosting ? BOOST_ACCEL_FORCE : NORMAL_ACCEL_FORCE;
 
                         if (targetThrottle > 0.0) {
                             if (forwardSpeed < speedCap) {
@@ -1329,17 +1227,8 @@ function ThreeScene() {
 
                     let targetSteer = 0;
                     if (aiDriverActiveRef.current) {
-                        const roadHalfWidth = (roadParamsRef.current?.roadWidth ?? 32.0) * 0.5;
-                        const roadAtCar = getProceduralRoadCurve(carPos.x, groundParamsRef.current.seed);
-                        const isOffRoadNow = Math.abs(carPos.z - roadAtCar.z) > (roadHalfWidth - 2.5);
-
-                        // Speed-adaptive steering lock for AI: full 0.42 rad (~24 deg) off-road to quickly lock onto yellow beam,
-                        // tapering smoothly to 0.18 rad (~10.3 deg) at 360 km/h on tarmac for stable highway handling
-                        const aiSpeedRatio = THREE.MathUtils.clamp((forwardSpeed - 15.0) / 75.0, 0.0, 1.0);
-                        const maxAiSteer = isOffRoadNow
-                            ? THREE.MathUtils.lerp(0.42, 0.28, THREE.MathUtils.clamp((forwardSpeed - 15.0) / 45.0, 0.0, 1.0))
-                            : THREE.MathUtils.lerp(0.40, 0.18, aiSpeedRatio);
-                        targetSteer = -aiSteerFactor * maxAiSteer;
+                        // Direct neural network steering actuation [-0.40 rad to +0.40 rad]
+                        targetSteer = -aiSteerFactor * 0.40;
                     } else {
                         if (keys.a) targetSteer = maxSteerAngle;
                         if (keys.d) targetSteer = -maxSteerAngle;
@@ -1382,37 +1271,40 @@ function ThreeScene() {
                             targetYawRate = THREE.MathUtils.clamp(kinematicYaw, -maxYawRate, maxYawRate);
                         }
                     }
-                    const yawDampRate = currentDriftFactor > 0.2 ? 10.0 : 8.0;
-                    const newYaw = THREE.MathUtils.damp(currentYaw, targetYawRate, yawDampRate, delta);
-                    const newPitch = THREE.MathUtils.damp(currentPitch, 0.0, 1.5, delta);
-                    const newRoll = THREE.MathUtils.damp(currentRoll, 0.0, 2.5, delta);
-
-                    const newAngVec = new THREE.Vector3()
-                        .addScaledVector(up, newYaw)
-                        .addScaledVector(lateral, newPitch)
-                        .addScaledVector(forward, newRoll);
-
-                    carBody.setAngvel(newAngVec, true);
-
-                    // Upright stabilization spring aligned with terrain normal (smoothly hugs slopes without bouncing)
+                    // Upright stabilization & terrain-relative orientation
                     let targetUp = new THREE.Vector3(0, 1, 0);
                     if (ground) {
                         const carTrans = carBody.translation();
                         const terrainH = ground.getHeightAt(carTrans.x, carTrans.z);
                         const clearance = carTrans.y - terrainH;
                         const groundNormal = ground.getNormalAt(carTrans.x, carTrans.z);
-                        const groundFactor = THREE.MathUtils.clamp(1.0 - (clearance - 0.1) / 1.2, 0.0, 1.0);
+                        const groundFactor = THREE.MathUtils.clamp(1.0 - (clearance - 0.1) / 1.5, 0.0, 1.0);
                         targetUp.copy(groundNormal).multiplyScalar(groundFactor)
                             .addScaledVector(new THREE.Vector3(0, 1, 0), 1.0 - groundFactor).normalize();
                     }
+
+                    const yawDampRate = currentDriftFactor > 0.2 ? 10.0 : 8.0;
+                    const newYaw = THREE.MathUtils.damp(currentYaw, targetYawRate, yawDampRate, delta);
+
+                    // Preserve pitch angular velocity so the chassis naturally tilts to climb steep mountain hills!
+                    // Do not clamp pitch to flat zero! Only apply gentle damping against excessive oscillation.
+                    const pitchDamped = currentPitch * Math.max(0.0, 1.0 - 0.5 * delta);
+                    const rollDamped = currentRoll * Math.max(0.0, 1.0 - 1.5 * delta);
+
+                    const newAngVec = new THREE.Vector3()
+                        .addScaledVector(up, newYaw)
+                        .addScaledVector(lateral, pitchDamped)
+                        .addScaledVector(forward, rollDamped);
+
+                    carBody.setAngvel(newAngVec, true);
 
                     const uprightDot = THREE.MathUtils.clamp(up.dot(targetUp), -1, 1);
                     const uprightAngle = Math.acos(uprightDot);
                     if (uprightAngle > 0.02) {
                         const correctionAxis = new THREE.Vector3().crossVectors(up, targetUp).normalize();
                         const angvelAlongAxis = angvel.x * correctionAxis.x + angvel.y * correctionAxis.y + angvel.z * correctionAxis.z;
-                        const springTorque = uprightAngle * CAR_MASS * 5.0;
-                        const dampingTorque = angvelAlongAxis * CAR_MASS * 0.45;
+                        const springTorque = uprightAngle * CAR_MASS * 14.0;
+                        const dampingTorque = angvelAlongAxis * CAR_MASS * 0.8;
                         const netTorque = (springTorque - dampingTorque) * delta;
                         carBody.applyTorqueImpulse({
                             x: correctionAxis.x * netTorque,
@@ -1427,8 +1319,8 @@ function ThreeScene() {
                         wheel.rotateX(rollDelta);
                     });
 
-                    // 4b. High-Speed Aerodynamic Downforce & Active Crest Retention
-                    // Keeps car firmly planted on terrain, prevents bouncing and launching into the air at high speeds!
+                    // 4b. Aerodynamic Downforce (Real-world F_down = v^2 * downforceFactor)
+                    // Real aerodynamic downforce firmly plants car to road at speed according to aerodynamic principles.
                     const downforceFactor = tyreParamsRef.current.highSpeedDownforce ?? 2.4;
                     if (absSpeed > 4.0 && downforceFactor > 0) {
                         const downforce = (absSpeed * absSpeed) * downforceFactor * CAR_MASS * 0.0014;
@@ -1439,21 +1331,19 @@ function ThreeScene() {
                         }, true);
                     }
 
-                    // 4c. Active Hill-Hug Suction:
-                    // If the chassis starts lifting above 0.08m, apply strong downward spring impulse to prevent airborne ski-jump launches!
-                    if (ground && groundClearance > 0.08) {
-                        const liftExcess = groundClearance - 0.08;
-                        const suction = THREE.MathUtils.clamp(liftExcess * 50.0, 0.0, 65.0) * CAR_MASS;
-                        carBody.applyImpulse({ x: 0, y: -suction * delta, z: 0 }, true);
-                    }
-
                     // 4d. Vertical Bounce Absorption (Suspension shock absorption when driving fast over rough terrain)
                     const bounceDamperVal = tyreParamsRef.current.bounceDamper ?? 1.4;
-                    if (bounceDamperVal > 0 && ground) {
-                        // When near terrain surface and experiencing upward vertical bounce
-                        if (linvel.y > 0.15) {
-                            const reboundImpulse = linvel.y * CAR_MASS * Math.min(10.0 * bounceDamperVal * delta, 0.60);
-                            carBody.applyImpulse({ x: 0, y: -reboundImpulse, z: 0 }, true);
+                    if (bounceDamperVal > 0 && ground && groundClearance > 0.12) {
+                        // Only damp velocity AWAY from the terrain surface normal (true airborne/suspension bounce)
+                        // NOT upward velocity from driving up a mountain slope!
+                        const velocityAwayFromTerrain = currentVel.dot(targetUp);
+                        if (velocityAwayFromTerrain > 0.25) {
+                            const reboundImpulse = velocityAwayFromTerrain * CAR_MASS * Math.min(6.0 * bounceDamperVal * delta, 0.40);
+                            carBody.applyImpulse({
+                                x: -targetUp.x * reboundImpulse,
+                                y: -targetUp.y * reboundImpulse,
+                                z: -targetUp.z * reboundImpulse
+                            }, true);
                         }
                     }
 
@@ -1524,7 +1414,6 @@ function ThreeScene() {
                     const forwardSpeed = currentVel.dot(forward);
                     const lateralSpeed = currentVel.dot(lateral);
                     const absSpeed = Math.abs(forwardSpeed);
-                    currentCarSpeed = absSpeed;
                     const speedKmh = absSpeed * 3.6;
                     const isDrifting = currentDriftFactor > 0.18 && (Math.abs(lateralSpeed) > 0.5 || keys.space) && absSpeed > 1.8;
 
@@ -1783,6 +1672,7 @@ function ThreeScene() {
         // 13. Safe Cleanup
         return () => {
             isMounted = false;
+            isDisposed = true;
             cancelAnimationFrame(animationId);
             window.removeEventListener('resize', handleResize);
             window.removeEventListener('keydown', handleKeyDown);
@@ -1815,6 +1705,20 @@ function ThreeScene() {
                 road.dispose();
                 road = null;
                 roadRef.current = null;
+            }
+
+            if (world) {
+                world.free();
+                world = null;
+            }
+
+            if (onnxSession) {
+                try {
+                    onnxSession.release();
+                } catch {
+                    // Ignore release error on unmount
+                }
+                onnxSession = null;
             }
 
             debugGeometry.dispose();

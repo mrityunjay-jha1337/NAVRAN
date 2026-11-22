@@ -507,12 +507,12 @@ export function projectToNearestRoadPoint(rawX, rawZ, seed = 1170.0, roadHalfWid
 /**
  * Samples a random target ahead along the road corridor with lateral offset.
  */
-export function sampleForwardRoadTarget(carX, seed = 1170.0, roadHalfWidth = 16.0, minDist = 50.0, maxDist = 130.0) {
+export function sampleForwardRoadTarget(carX, seed = 1170.0, roadHalfWidth = 16.0, minDist = 65.0, maxDist = 150.0) {
     const dist = minDist + Math.random() * (maxDist - minDist);
     const targetX = carX + dist;
     const road = getProceduralRoadCurve(targetX, seed);
-    // Sample within comfortable drivable corridor (+-8.5m) so car can physically touch it directly
-    const lateralJitter = (Math.random() * 2.0 - 1.0) * 8.5;
+    // Sample within comfortable drivable corridor (+-6.5m) so car can physically touch it directly
+    const lateralJitter = (Math.random() * 2.0 - 1.0) * 6.5;
     const rawZ = road.z + lateralJitter;
     return projectToNearestRoadPoint(targetX, rawZ, seed, roadHalfWidth * 0.75);
 }

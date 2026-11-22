@@ -14,7 +14,7 @@ class RoadConfig:
     """Analytical Road Geometry Constants."""
     ROAD_WIDTH: float = 32.0
     HALF_WIDTH: float = 16.0
-    CRASH_BOUNDARY_OFFSET: float = 16.5   # Strict crash boundary: leaving 16m tarmac by >0.5m causes immediate termination
+    CRASH_BOUNDARY_OFFSET: float = 20.0   # Crash boundary matches 20m mountain shoulder in three.jsx
     DEFAULT_SEED: float = 1170.0
     MAX_LOOKAHEAD_DIST: float = 300.0
     RAY_ANGLES_RAD: Tuple[float, ...] = (
@@ -38,7 +38,7 @@ class VehicleConfig:
     """Vehicle Dynamics Constants matching Rapier3D vehicle in three.jsx."""
     MASS: float = 1500.0                    # Vehicle mass (kg)
     NORMAL_MAX_SPEED: float = 40.0          # Normal top speed (m/s) ~144 km/h
-    BOOST_MAX_SPEED: float = 100.0          # Shift Nitro top speed (m/s) ~360 km/h
+    BOOST_MAX_SPEED: float = 65.0           # Shift Nitro top speed (m/s) ~234 km/h
     NORMAL_ACCEL_FORCE: float = 1500.0 * 18.0  # 27,000 N
     BOOST_ACCEL_FORCE: float = 1500.0 * 40.0   # 60,000 N (~2.22x boost)
     BRAKE_FORCE: float = 1500.0 * 30.0         # 45,000 N
@@ -46,33 +46,33 @@ class VehicleConfig:
     STEER_RESPONSE_RATE: float = 12.0       # Steering smoothing factor
     WHEELBASE: float = 2.55                 # Wheelbase length (meters)
     LATERAL_GRIP_DAMPING: float = 0.85      # Lateral tire slip dampening
-    MAX_TIRE_LAT_ACCEL: float = 13.5        # Max lateral cornering acceleration (~1.38g) before centrifugal tire slip
+    MAX_TIRE_LAT_ACCEL: float = 22.0        # Max lateral cornering acceleration (~2.24g) matching Rapier downforce grip
     PHYSICS_DT: float = 1.0 / 60.0          # 60 Hz simulation time-step
-    SHIFT_THRESHOLD: float = 0.20           # Action[2] > 0.20 triggers nitro boost
+    SHIFT_THRESHOLD: float = 0.0            # Action[2] > 0.0 triggers nitro boost (symmetric 0-boundary)
 
 
 @dataclass(frozen=True)
 class RewardConfig:
     """Robust Highway Path-Following & Target Interception Reward Formulation."""
-    FORWARD_PROGRESS_WEIGHT: float = 4.0    # Continuous longitudinal progress along road corridor
+    FORWARD_PROGRESS_WEIGHT: float = 2.5    # Continuous longitudinal progress along road corridor
     SPEED_WEIGHT: float = 2.0               # Positive reward for maintaining high forward velocity
     SPEED_NORMALIZER: float = 45.0          # 45 m/s (~162 km/h) normalizer
-    ROAD_STAY_REWARD: float = 8.0           # Strong direct reward for keeping wheels on tarmac
-    CENTERLINE_WEIGHT: float = 10.0         # High-priority steep Gaussian centerline keeping
-    TARGET_HEADING_WEIGHT: float = 3.0      # Guidance alignment towards target beacon
-    TARGET_ARRIVAL_BONUS: float = 150.0     # Massive bonus for PHYSICALLY touching target coordinates
-    TARGET_MISS_PENALTY: float = -50.0      # Penalty for crossing X without touching target
-    TARGET_ARRIVAL_RADIUS: float = 5.0      # Strict physical touch radius (5.0 meters)
-    OFF_ROAD_BASE_PENALTY: float = -30.0    # Punishing flat penalty as soon as car leaves tarmac
-    OFF_ROAD_PENALTY_SCALE: float = -40.0   # Extreme penalty per meter outside tarmac boundary
-    STANDSTILL_PENALTY: float = -2.0        # Active penalty for standing still (ELIMINATES LAZY CAMPING)
-    REVERSE_PENALTY: float = -5.0           # Penalty for driving backwards
-    AIRBORNE_PENALTY: float = -20.0         # Severe penalty for being airborne / jumping off road
-    AIRBORNE_CRASH_PENALTY: float = -150.0  # Catastrophic penalty if airborne for prolonged steps
-    TACTICAL_BOOST_REWARD: float = 3.0      # Nitro boost ONLY on clean road corridor
-    STEER_JERK_PENALTY: float = 0.05        # Smooth steering (dSteer^2)
-    THROTTLE_JERK_PENALTY: float = 0.02     # Smooth throttle (dThrottle^2)
-    CRASH_PENALTY: float = -300.0           # Catastrophic off-road crash penalty
+    ROAD_STAY_REWARD: float = 1.5           # Direct reward for driving on tarmac
+    CENTERLINE_WEIGHT: float = 0.0          # ZERO centerline bias - car is free to maneuver across all lanes
+    TARGET_HEADING_WEIGHT: float = 2.0      # Guidance alignment towards target beacon
+    TARGET_ARRIVAL_BONUS: float = 30.0      # Scaled bonus for PHYSICALLY touching target coordinates
+    TARGET_MISS_PENALTY: float = -20.0      # Penalty for passing target without touching it
+    TARGET_ARRIVAL_RADIUS: float = 3.5      # Physical touch radius (3.5 meters: car chassis physically collides with beacon ring)
+    OFF_ROAD_BASE_PENALTY: float = -6.0     # Flat penalty as soon as car leaves tarmac
+    OFF_ROAD_PENALTY_SCALE: float = -3.0    # Linear penalty per meter outside tarmac boundary
+    STANDSTILL_PENALTY: float = -5.0        # Active penalty for crawling or standing still
+    REVERSE_PENALTY: float = -1.5           # Penalty for driving backwards
+    AIRBORNE_PENALTY: float = -3.0          # Penalty for being airborne / jumping off road
+    AIRBORNE_CRASH_PENALTY: float = -10.0   # Penalty if airborne for prolonged steps
+    TACTICAL_BOOST_REWARD: float = 12.0     # Direct reward for nitro boosting on straight road
+    STEER_JERK_PENALTY: float = 0.01        # Smooth steering (dSteer^2)
+    THROTTLE_JERK_PENALTY: float = 0.005    # Smooth throttle (dThrottle^2)
+    CRASH_PENALTY: float = -25.0            # Normalized off-road crash penalty
 
 
 @dataclass(frozen=True)
@@ -89,19 +89,19 @@ class ModelConfig:
 @dataclass(frozen=True)
 class TrainingConfig:
     """PPO Vectorized Multi-Worker Hyperparameters."""
-    NUM_WORKERS: int = 8                    # 8 parallel CPU simulation environments
-    N_STEPS: int = 512                      # Rollout steps per env (total batch = 4,096)
+    NUM_WORKERS: int = 4                    # 4 parallel CPU simulation environments (matched to 4 CPU cores)
+    N_STEPS: int = 512                      # Rollout steps per env (total batch = 2,048)
     BATCH_SIZE: int = 128                   # Mini-batch size optimized for fast convergence
-    N_EPOCHS: int = 8                       # PPO optimization epochs per rollout
-    LEARNING_RATE: float = 3e-4             # Adam learning rate
-    GAMMA: float = 0.995                    # Discount factor
+    N_EPOCHS: int = 6                       # PPO optimization epochs per rollout
+    LEARNING_RATE: float = 1e-4             # Adam learning rate for stable policy refinement
+    GAMMA: float = 0.99                     # Discount factor (stable returns)
     GAE_LAMBDA: float = 0.95                # GAE lambda
     CLIP_RANGE: float = 0.20                # PPO clip ratio
-    ENT_COEF: float = 0.005                 # Entropy coefficient for exploration
-    VF_COEF: float = 0.50                   # Value function loss coefficient
+    ENT_COEF: float = 0.005                 # Entropy coefficient for stable exploration
+    VF_COEF: float = 0.25                   # Value function loss coefficient (avoids critic dominating actor gradient)
     MAX_GRAD_NORM: float = 0.50             # Gradient clipping threshold
-    TOTAL_TIMESTEPS: int = 1_000_000        # Stage 1 + Stage 2 total steps
-    STAGE_1_TIMESTEPS: int = 250_000        # Centering & basic speed
+    TOTAL_TIMESTEPS: int = 150_000          # Stage 1 (30k) + Stage 2 (120k) total steps
+    STAGE_1_TIMESTEPS: int = 30_000         # Stage 1 target-homing steering mastery before nitro
     MAX_EPISODE_STEPS: int = 2000           # Episode truncation threshold
 
     # File Paths

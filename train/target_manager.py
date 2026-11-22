@@ -82,18 +82,18 @@ class TargetManager:
         self,
         car_x: float,
         seed: float,
-        min_dist: float = 50.0,
-        max_dist: float = 130.0
+        min_dist: float = 65.0,
+        max_dist: float = 150.0
     ) -> Tuple[float, float, float]:
         """
         Generates a forward waypoint along the road corridor.
-        Samples within drivable corridor (+-8.5m) matching three.jsx.
+        Samples within drivable corridor (+-6.5m) matching three.jsx.
         """
         dist = random.uniform(min_dist, max_dist)
         target_x = car_x + dist
         road_z, _ = get_procedural_road_curve(target_x, seed)
 
-        lateral_jitter = random.uniform(-8.5, 8.5)
+        lateral_jitter = random.uniform(-6.5, 6.5)
         raw_z = road_z + lateral_jitter
 
         return self.project_to_nearest_road_point(target_x, raw_z, seed)

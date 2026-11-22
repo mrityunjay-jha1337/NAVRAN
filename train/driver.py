@@ -175,7 +175,7 @@ def check_environment_sanity(steps: int = 1000):
 def run_training_cmd(
     timesteps: int = TRAIN_CONFIG.TOTAL_TIMESTEPS,
     workers: int = TRAIN_CONFIG.NUM_WORKERS,
-    stage: int = 2,
+    stage: int = 1,
     resume: Optional[str] = None
 ):
     """Entry point when the user triggers training."""
@@ -237,7 +237,7 @@ Available Workflow Commands:
     train_parser = subparsers.add_parser("train", help="Start headless PPO policy training")
     train_parser.add_argument("--timesteps", type=int, default=TRAIN_CONFIG.TOTAL_TIMESTEPS, help="Total training timesteps")
     train_parser.add_argument("--workers", type=int, default=TRAIN_CONFIG.NUM_WORKERS, help="Number of parallel CPU workers")
-    train_parser.add_argument("--stage", type=int, default=2, choices=[1, 2], help="Curriculum stage (1=basic, 2=nitro+targets)")
+    train_parser.add_argument("--stage", type=int, default=1, choices=[1, 2], help="Curriculum stage (1=basic, 2=nitro+targets)")
     train_parser.add_argument("--resume", type=str, default=None, help="Path to checkpoint to resume from")
 
     # Command: export
